@@ -5,6 +5,7 @@ Copied from https://docs.python.org/3/howto/logging-cookbook.html#using-a-contex
 """
 
 import argparse
+import json
 import logging
 import os
 import pickle
@@ -153,6 +154,103 @@ class GradientInspectionCallback(lightning.Callback):
         # and visualize mean, median, top-k
         pl_module.grad_accum_buffer.zero_()
         pl_module.grad_step = 0
+
+
+class SpeedrunCallback(lightning.Callback):
+  """Sample-quality speedrun, in the spirit of modded-nanogpt.
+
+  Tracks training wall-clock time (excluding validation, which is
+  where samples are generated and scored) and appends one JSON line
+  per evaluation to `log_path` with the time, step, tokens and the
+  metrics in `LOGGED_METRICS`. Analyse the logs with
+  speedrun_report.py.
+
+  The target is reached when val/gen_ppl <= max_gen_ppl and
+  val/sample_entropy >= min_entropy (each check is skipped when
+  null). The entropy floor prevents low-entropy, repetitive samples
+  from passing as high quality.
+  """
+  LOGGED_METRICS = ('val/gen_ppl', 'val/sample_entropy', 'val/nll')
+
+  def __init__(self, log_path, max_gen_ppl=None, min_entropy=None,
+               stop_on_target=False):
+    self.log_path = log_path
+    self.max_gen_ppl = max_gen_ppl
+    self.min_entropy = min_entropy
+    self.stop_on_target = stop_on_target
+    self.train_time = 0.
+    self._t_start = None
+    self.reached = False
+
+  def state_dict(self):
+    # Keeps the clock running across preemptions / requeues.
+    return {'train_time': self.train_time, 'reached': self.reached}
+
+  def load_state_dict(self, state_dict):
+    self.train_time = state_dict['train_time']
+    self.reached = state_dict['reached']
+
+  def _sync(self):
+    if torch.cuda.is_available():
+      torch.cuda.synchronize()
+
+  def _resume(self):
+    self._sync()
+    self._t_start = time.perf_counter()
+
+  def _pause(self):
+    if self._t_start is not None:
+      self._sync()
+      self.train_time += time.perf_counter() - self._t_start
+      self._t_start = None
+
+  def on_train_start(self, trainer, pl_module):
+    self._resume()
+
+  def on_validation_start(self, trainer, pl_module):
+    self._pause()
+
+  def on_validation_end(self, trainer, pl_module):
+    if not trainer.sanity_checking:
+      self._report(trainer, pl_module)
+    self._resume()
+
+  def on_train_end(self, trainer, pl_module):
+    self._pause()
+
+  def _report(self, trainer, pl_module):
+    tokens = (trainer.global_step
+              * pl_module.config.loader.global_batch_size
+              * pl_module.config.model.length)
+    record = {'step': trainer.global_step,
+              'tokens': tokens,
+              'train_time_min': self.train_time / 60}
+    for name in self.LOGGED_METRICS:
+      value = trainer.callback_metrics.get(name)
+      record[name] = None if value is None else value.item()
+    gen_ppl = record['val/gen_ppl']
+    entropy = record['val/sample_entropy']
+    if (not self.reached and gen_ppl is not None
+        and (self.max_gen_ppl is None or gen_ppl <= self.max_gen_ppl)
+        and (self.min_entropy is None or entropy >= self.min_entropy)
+        and (self.max_gen_ppl, self.min_entropy) != (None, None)):
+      self.reached = True
+      record['reached_target'] = True
+      lightning.pytorch.utilities.rank_zero_info(
+        f'Target reached: gen_ppl={gen_ppl:.2f}, '
+        f'entropy={entropy:.3f} after '
+        f'{self.train_time / 60:.2f} min, step '
+        f'{trainer.global_step}, {tokens / 1e9:.3f}B tokens.')
+      if self.stop_on_target:
+        trainer.should_stop = True
+    if trainer.is_global_zero:
+      with fsspec.open(self.log_path, 'a') as f:
+        f.write(json.dumps(record) + '\n')
+    if trainer.logger is not None:
+      trainer.logger.log_metrics(
+        {'speedrun/train_time_min': record['train_time_min'],
+         'speedrun/tokens': float(tokens)},
+        step=trainer.global_step)
 
 
 def get_logger(name=__name__, level=logging.INFO) -> logging.Logger:

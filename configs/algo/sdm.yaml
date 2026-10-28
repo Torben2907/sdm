@@ -1,0 +1,39 @@
+# Simplex Diffusion Models (arXiv:2609.35553). See simplex.py.
+# Defaults follow the paper's TinyGSM setup (Sec. 5.2, J.5); the
+# paper does not state the concentration schedule used on OWT.
+name: sdm
+backbone: dit
+parameterization: mean
+time_conditioning: True
+T: 0
+subs_masking: False
+causal_attention: False
+ignore_bos: False
+loss_type: elbo  # The cross-entropy (11) is an ELBO (Prop. F.1)
+
+input: expectation  # expectation (P_t^T E) / argmax (Sec. J.2)
+self_conditioning: False  # Sec. I.3; train for ~77% of the steps to match FLOPs
+p_self_cond: 0.9
+
+# c_t = 1 / nu_t - 1 (Sec. 4.2)
+concentration:
+  type: constant-linear  # constant / constant-linear / inverse-temperature
+  nu_0: 0.2
+  nu_1: 0.5
+  ell: 0.2
+  eps: 4.0  # only for inverse-temperature: c_t = eps / (1 - alpha_t)
+
+# Distribution of t during training (Sec. J.1)
+time_sampler:
+  type: adaptive  # uniform / adaptive
+  buffer_size: 524288
+  warmup_steps: 1000
+  update_every: 50
+  num_bins: 50
+  ema: 0.9
+  grid_size: 1000
+
+sampler:
+  kappa: 1.0  # churn; 1 worked best in the paper
+  grid: adaptive  # linear / cosine / adaptive (needs the adaptive time sampler)
+  temperature: 1.0

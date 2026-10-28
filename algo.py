@@ -1,14 +1,14 @@
-import os
 import collections
 import copy
+import os
 import pickle
-from typing import Optional
 
 import fsspec
 import numpy as np
 import torch
 import torch.nn.functional as F
 
+import simplex
 import trainer_base
 import utils
 
@@ -38,9 +38,9 @@ class AR(trainer_base.TrainerBase):
     valid_tokens = valid_tokens[:, 1:]
     return input_tokens, output_tokens, valid_tokens
 
-  def nll(self, input_tokens, output_tokens,
-          current_accumulation_step):
-    del current_accumulation_step
+  def nll(self, input_tokens, labels, output_tokens,
+          current_accumulation_step=None, train_mode=False):
+    del labels, current_accumulation_step, train_mode
     output = self.backbone(input_tokens, None)
     output[:, :, self.mask_index] = self.neg_infinity
     output = output.log_softmax(-1)
@@ -383,8 +383,8 @@ class Integral(torch.autograd.Function):
     gamma_min = data['gamma_min']
     if (gamma_t.max() > gamma_max) or (
       gamma_t.min() < gamma_min):
-      print('max:{} {}'.format(gamma_t.max(), gamma_max))
-      print('min:{} {}'.format(gamma_t.min(), gamma_min))
+      print(f'max:{gamma_t.max()} {gamma_max}')
+      print(f'min:{gamma_t.min()} {gamma_min}')
       gamma_t = torch.clip(gamma_t, gamma_min, gamma_max)
     indices = torch.round(
       (data['num_points'] - 1) * (gamma_t - gamma_min) / (
@@ -756,3 +756,168 @@ class Distillation(DUO):
              on_epoch=False,
              sync_dist=True)
     return super().training_step(batch, batch_idx)
+
+
+class SDM(trainer_base.Diffusion):
+  """Simplex Diffusion Model (arXiv:2609.35553).
+
+  Forward process: P_t ~ Dir(c_t (alpha_t e_x0 + (1 - alpha_t) pi))
+  with alpha_t = 1 - t and a uniform prior pi. Trained with the
+  cross-entropy loss (11); sampled with the DDIM-style transition of
+  Prop. 3.3. See simplex.py for the math.
+  """
+  def __init__(self, config, tokenizer):
+    super().__init__(config, tokenizer)
+    cfg = self.config.algo
+    self.input_mode = cfg.input
+    self.self_conditioning = cfg.self_conditioning
+    self.p_self_cond = cfg.p_self_cond
+    self.concentration = simplex.ConcentrationSchedule(
+      **cfg.concentration)
+    self.time_sampler = None
+    if cfg.time_sampler.type == 'adaptive':
+      self.time_sampler = simplex.AdaptiveTimeSampler(
+        **{k: v for k, v in cfg.time_sampler.items()
+           if k != 'type'})
+    self._validate_configuration()
+
+  def _validate_configuration(self):
+    super()._validate_configuration()
+    assert self.input_mode in {'expectation', 'argmax'}
+    assert self.config.algo.time_sampler.type in {
+      'uniform', 'adaptive'}
+    assert self.config.algo.sampler.grid in {
+      'linear', 'cosine', 'adaptive'}
+    if self.config.algo.sampler.grid == 'adaptive':
+      assert self.time_sampler is not None, \
+        'The adaptive grid requires the adaptive time sampler'
+    assert 0 <= self.config.algo.sampler.kappa <= 1
+
+  def _concentration_at(self, t):
+    t = torch.tensor(t, dtype=torch.float64)
+    return self.concentration(t, 1 - t).item()
+
+  def _sample_t(self, n, accum_step):
+    t = super()._sample_t(n, accum_step)
+    # Only warp the training times; validation stays uniform so
+    # that runs with different time samplers remain comparable.
+    if accum_step is not None and self.time_sampler is not None:
+      t = self.time_sampler.inverse_cdf(t).clamp_min(
+        self.sampling_eps)
+    return t
+
+  def _zero_latent(self, batch_dims):
+    if not self.self_conditioning:
+      return None
+    return torch.zeros(*batch_dims, self.config.model.hidden_size,
+                       device=self.device)
+
+  def _denoise(self, log_p_t, t, h_prev=None):
+    """Returns log P_theta(t, P_t) and the last hidden state."""
+    if self.input_mode == 'argmax':
+      nn_input = log_p_t.argmax(-1)
+    else:
+      # The embedding layer computes softmax(log P_t)^T E = P_t^T E.
+      nn_input = log_p_t
+    with torch.amp.autocast('cuda', dtype=torch.float32):
+      logits, hidden = self.backbone(
+        x=nn_input, sigma=self._process_sigma(t), h_prev=h_prev,
+        return_hidden=True)
+    return logits.log_softmax(-1), hidden
+
+  def nll(self, x0, labels, output_tokens,
+          current_accumulation_step=None, train_mode=False):
+    del labels, output_tokens
+    t = self._sample_t(x0.shape[0],
+                       current_accumulation_step)[:, None]
+    alpha_t = 1 - t
+    log_p_t = simplex.sample_log_dirichlet(
+      simplex.dirichlet_params(
+        x0, alpha_t, self.concentration(t, alpha_t),
+        self.vocab_size))
+
+    # Without SC we still feed h_prev = 0, as in Sec. I.3.
+    h_prev = self._zero_latent(x0.shape)
+    if (self.self_conditioning and train_mode
+        and torch.rand(()) < self.p_self_cond):
+      with torch.no_grad():
+        _, h_prev = self._denoise(log_p_t, t, h_prev)
+    log_x_theta, _ = self._denoise(log_p_t, t, h_prev)
+    loss = - log_x_theta.gather(-1, x0[..., None]).squeeze(-1)
+
+    if train_mode and self.time_sampler is not None:
+      self._record_time_losses(t.squeeze(-1),
+                               loss.detach().mean(-1))
+    return loss
+
+  def _record_time_losses(self, t, seq_loss):
+    if self.trainer.world_size > 1:
+      t = self.all_gather(t).flatten()
+      seq_loss = self.all_gather(seq_loss).flatten()
+    self.time_sampler.push(t, seq_loss)
+
+  def training_step(self, batch, batch_idx):
+    loss = super().training_step(batch, batch_idx)
+    if self.time_sampler is not None:
+      self.time_sampler.maybe_update(self.global_step)
+    return loss
+
+  def _sampling_grid(self, num_steps):
+    """0 = t_0 < t_1 < ... < t_M = 1 (Sec. J.1)."""
+    u = torch.linspace(0, 1, num_steps + 1, device=self.device,
+                       dtype=torch.float64)
+    grid_type = self.config.algo.sampler.grid
+    if grid_type == 'linear':
+      grid = u
+    elif grid_type == 'cosine':
+      grid = torch.cos(torch.pi / 2 * (1 - u))
+    else:
+      grid = self.time_sampler.inverse_cdf(u.float()).double()
+    grid[0], grid[-1] = 0., 1.
+    return grid.tolist()
+
+  def _shape_prediction(self, log_x0):
+    if self.config.sampling.use_float64:
+      log_x0 = log_x0.to(torch.float64)
+    log_x0 = (log_x0 / self.config.algo.sampler.temperature
+              ).log_softmax(-1)
+    if self.p_nucleus < 1:
+      log_x0 = utils.top_k_top_p_filtering(log_x0,
+                                           top_p=self.p_nucleus)
+    return log_x0
+
+  @torch.no_grad()
+  def generate_samples(self, num_samples, labels=None,
+                       num_steps=None, eps=None):
+    """Alg. 2, with the multi-token extension of Sec. C.1."""
+    del labels, eps
+    if num_steps is None:
+      num_steps = self.config.sampling.steps
+    kappa = self.config.algo.sampler.kappa
+    grid = self._sampling_grid(num_steps)
+    batch_dims = (num_samples, self.num_tokens)
+    ones = torch.ones(num_samples, 1, device=self.device)
+
+    log_p = simplex.sample_log_dirichlet(torch.full(
+      (*batch_dims, self.vocab_size),
+      self._concentration_at(1.) / self.vocab_size,
+      device=self.device))
+    h_prev = self._zero_latent(batch_dims)
+    for k in range(num_steps, 1, -1):
+      t, s = grid[k], grid[k - 1]
+      log_x0, hidden = self._denoise(log_p, t * ones, h_prev)
+      if self.self_conditioning:
+        h_prev = hidden
+      x0 = trainer_base.sample_categorical(
+        self._shape_prediction(log_x0).exp())
+      log_p = simplex.simplex_transition(
+        log_p, x0, alpha_s=1 - s, alpha_t=1 - t,
+        conc_s=self._concentration_at(s),
+        conc_t=self._concentration_at(t),
+        kappa=kappa, vocab_size=self.vocab_size)
+
+    log_x0, _ = self._denoise(log_p, grid[1] * ones, h_prev)
+    probs = self._shape_prediction(log_x0).exp()
+    if self.config.sampling.noise_removal == 'greedy':
+      return probs.argmax(-1)
+    return trainer_base.sample_categorical(probs)

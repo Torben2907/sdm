@@ -440,6 +440,14 @@ class DIT(nn.Module, huggingface_hub.PyTorchModelHubMixin):
     dim = config.model.hidden_size
     cond_dim = config.model.cond_dim
     self.vocab_embed = EmbeddingLayer(dim, vocab_size)
+    # Self-conditioning (Jo et al., 2026): the previous latent is
+    # added to the input embedding through a LayerNorm whose scale
+    # and shift are initialized to zero.
+    self.self_cond_norm = None
+    if config.algo.get('self_conditioning', False):
+      self.self_cond_norm = nn.LayerNorm(dim)
+      self.self_cond_norm.weight.data.zero_()
+      self.self_cond_norm.bias.data.zero_()
     if not self.causal:
       self.sigma_map = TimestepEmbedder(cond_dim)
     self.rotary_emb = Rotary(dim // config.model.n_heads)
@@ -474,9 +482,12 @@ class DIT(nn.Module, huggingface_hub.PyTorchModelHubMixin):
     else:
       return  bias_dropout_add_scale_fused_inference
 
-  def forward(self, x, sigma, class_cond=None, weights=None):
+  def forward(self, x, sigma, class_cond=None, weights=None,
+              h_prev=None, return_hidden=False):
     assert class_cond is None, 'Not implemented for DiT'
     x = self.vocab_embed(x, weights)
+    if h_prev is not None:
+      x = x + self.self_cond_norm(h_prev.float())
     if self.causal:
       t_cond = None
     else:
@@ -486,6 +497,9 @@ class DIT(nn.Module, huggingface_hub.PyTorchModelHubMixin):
     with torch.amp.autocast('cuda', dtype=torch.bfloat16):
       for i in range(len(self.blocks)):
         x = self.blocks[i](x, rotary_cos_sin, c=t_cond)
+      hidden = x
       x = self.output_layer(x, c=t_cond)
 
+    if return_hidden:
+      return x, hidden
     return x

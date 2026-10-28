@@ -1,0 +1,9 @@
+speedrun:
+  _target_: utils.SpeedrunCallback
+  log_path: ${checkpointing.save_dir}/speedrun.jsonl
+  # Target: val/gen_ppl <= max_gen_ppl at val/sample_entropy >= min_entropy.
+  # Leave null to only record the curve and pick the target post hoc
+  # with speedrun_report.py (real OWT data: gen_ppl 15.2, entropy 5.46).
+  max_gen_ppl: null
+  min_entropy: null
+  stop_on_target: False
