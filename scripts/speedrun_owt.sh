@@ -23,14 +23,17 @@
 # paper), AR samples token by token. Validation time is excluded
 # from the clock; compare runs with speedrun_report.py.
 #
-# Usage: sbatch scripts/speedrun_owt.sh {ar|mdlm|duo|sdm} [max_steps]
+# Usage: sbatch scripts/speedrun_owt.sh {ar|mdlm|duo|sdm} [max_steps] [tag]
+# `tag` names the output dir (outputs/speedrun/<tag>) and the WandB
+# run; it defaults to the algo. A run with an existing tag resumes
+# from outputs/speedrun/<tag>/checkpoints/last.ckpt.
 
 algo=$1
 max_steps=${2:-100000}
-num_gpus=8
+tag=${3:-$algo}
+num_gpus=$(nvidia-smi -L | wc -l)
 batch_size=32
 val_every=2500  # optimizer steps
-accumulate=$((512 / (num_gpus * batch_size)))
 
 case $algo in
   ar)
@@ -48,13 +51,17 @@ case $algo in
       algo.curriculum.start=0
       algo.curriculum.end=$((max_steps / 2))) ;;
   sdm)
+    # Noising materializes several (B, L, vocab) float32 tensors
+    # (~10 GiB peak at B=8), so B=32 OOMs on 40GB GPUs.
+    batch_size=8
     algo_args=(algo=sdm) ;;
   *)
     echo "Unknown algo: $algo (expected ar|mdlm|duo|sdm)"; exit 1 ;;
 esac
+accumulate=$((512 / (num_gpus * batch_size)))
 
 export HYDRA_FULL_ERROR=1
-srun python -u -m main \
+python -u -m main \
   "${algo_args[@]}" \
   data=openwebtext-split \
   model=small \
@@ -62,6 +69,7 @@ srun python -u -m main \
   loader.global_batch_size=512 \
   loader.batch_size=$batch_size \
   loader.eval_batch_size=8 \
+  loader.num_workers=16 \
   trainer.max_steps=$max_steps \
   trainer.val_check_interval=$((val_every * accumulate)) \
   trainer.limit_val_batches=8 \
@@ -72,5 +80,5 @@ srun python -u -m main \
   sampling.steps=64 \
   sampling.num_sample_batches=4 \
   sampling.p_nucleus=1.0 \
-  hydra.run.dir=outputs/speedrun/$algo \
-  wandb.name=speedrun-owt-$algo
+  hydra.run.dir=outputs/speedrun/$tag \
+  wandb.name=speedrun-owt-$tag
