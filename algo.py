@@ -14,6 +14,9 @@ import utils
 
 
 class AR(trainer_base.TrainerBase):
+  supported_penalties = frozenset({'freq_penalty',
+                                   'anneal_temperature'})
+
   def __init__(self, config, tokenizer):
     vocab_size = tokenizer.vocab_size
     if (not hasattr(tokenizer, 'mask_token')
@@ -61,11 +64,29 @@ class AR(trainer_base.TrainerBase):
              .to(self.device))
     if self.config.sampling.use_float64:
       noise = noise.to(torch.float64)
+    temperature = self.config.algo.sampler.temperature
+    lam = self.config.sampling.freq_penalty
     for i in range(num_pred_tokens):
-      output = self.backbone(x[:, :i + 1], None)
-      output[:, :, self.mask_index] = self.neg_infinity
-      output = output.log_softmax(-1)
-      y = (output[:, -1, :] + noise[:, i, :]).argmax(-1)
+      logits = self.backbone(x[:, :i + 1], None)[:, -1, :]
+      logits[:, self.mask_index] = self.neg_infinity
+      logits = logits.to(noise.dtype).log_softmax(-1)
+      # Logit shaping (Deschenaux et al. 2026, App. M): (annealed)
+      # temperature, then the frequency penalty on the tokens
+      # generated so far (the BOS token excluded), then top-p.
+      # AR has no diffusion time, so the paper anneals over token
+      # positions; the direction is not specified there. We mirror
+      # the diffusion samplers, which start at t = 1: the first token
+      # uses T_finish and the last T_start.
+      t = 1 - i / max(1, num_pred_tokens - 1)
+      logits = logits / utils.annealed_temperature(
+        t, temperature, self.config.sampling)
+      logits = utils.sequence_frequency_penalty(
+        logits, x[:, 1:i + 1], lam)
+      logits = logits.log_softmax(-1)
+      if self.p_nucleus < 1:
+        logits = utils.top_k_top_p_filtering(
+          logits, top_p=self.p_nucleus)
+      y = (logits + noise[:, i, :]).argmax(-1)
       x[:, i + 1] = y
     return x
 
@@ -766,6 +787,10 @@ class SDM(trainer_base.Diffusion):
   cross-entropy loss (11); sampled with the DDIM-style transition of
   Prop. 3.3. See simplex.py for the math.
   """
+  supported_penalties = frozenset({'freq_penalty',
+                                   'local_freq_penalty',
+                                   'anneal_temperature'})
+
   def __init__(self, config, tokenizer):
     super().__init__(config, tokenizer)
     cfg = self.config.algo
@@ -860,6 +885,15 @@ class SDM(trainer_base.Diffusion):
     loss = super().training_step(batch, batch_idx)
     if self.time_sampler is not None:
       self.time_sampler.maybe_update(self.global_step)
+      # Coverage of low noise levels: P(t < 0.1) and P(t < 0.3) under
+      # the current time sampler. A drop to 0 means those noise
+      # levels are no longer trained (see AdaptiveTimeSampler).
+      cdf = simplex._interp(
+        torch.tensor([0.1, 0.3], device=self.device),
+        self.time_sampler.t_grid, self.time_sampler.cdf)
+      self.log_dict({'time_sampler/p_t_below_0.1': cdf[0],
+                     'time_sampler/p_t_below_0.3': cdf[1]},
+                    on_step=True, on_epoch=False, sync_dist=False)
     return loss
 
   def _sampling_grid(self, num_steps):
@@ -876,11 +910,23 @@ class SDM(trainer_base.Diffusion):
     grid[0], grid[-1] = 0., 1.
     return grid.tolist()
 
-  def _shape_prediction(self, log_x0):
+  def _shape_prediction(self, log_x0, log_p_t, t):
+    """Logit shaping of App. M: (annealed) temperature, then the
+    sequence and local frequency penalties (counted on argmax P_t),
+    then top-p."""
     if self.config.sampling.use_float64:
       log_x0 = log_x0.to(torch.float64)
-    log_x0 = (log_x0 / self.config.algo.sampler.temperature
-              ).log_softmax(-1)
+    log_x0 = log_x0 / utils.annealed_temperature(
+      t, self.config.algo.sampler.temperature, self.config.sampling)
+    lam = self.config.sampling.freq_penalty
+    gamma = self.config.sampling.local_freq_penalty
+    if lam > 0 or gamma > 0:
+      top = log_p_t.argmax(-1)
+      log_x0 = utils.sequence_frequency_penalty(log_x0, top, lam)
+      log_x0 = utils.local_frequency_penalty(
+        log_x0, top, alpha_t=1 - t, gamma=gamma,
+        vocab_size=self.vocab_size)
+    log_x0 = log_x0.log_softmax(-1)
     if self.p_nucleus < 1:
       log_x0 = utils.top_k_top_p_filtering(log_x0,
                                            top_p=self.p_nucleus)
@@ -909,7 +955,7 @@ class SDM(trainer_base.Diffusion):
       if self.self_conditioning:
         h_prev = hidden
       x0 = trainer_base.sample_categorical(
-        self._shape_prediction(log_x0).exp())
+        self._shape_prediction(log_x0, log_p, t).exp())
       log_p = simplex.simplex_transition(
         log_p, x0, alpha_s=1 - s, alpha_t=1 - t,
         conc_s=self._concentration_at(s),
@@ -917,7 +963,7 @@ class SDM(trainer_base.Diffusion):
         kappa=kappa, vocab_size=self.vocab_size)
 
     log_x0, _ = self._denoise(log_p, grid[1] * ones, h_prev)
-    probs = self._shape_prediction(log_x0).exp()
+    probs = self._shape_prediction(log_x0, log_p, grid[1]).exp()
     if self.config.sampling.noise_removal == 'greedy':
       return probs.argmax(-1)
     return trainer_base.sample_categorical(probs)

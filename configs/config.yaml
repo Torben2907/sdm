@@ -28,6 +28,16 @@ sampling:
   noise_removal: ancestral  # 'ancestral', 'greedy', 'none'
   use_float64: True
   p_nucleus: 1.0
+  # Logit shaping of Deschenaux et al. (2026), App. M, in the order
+  # temperature -> frequency penalties -> top-p. The temperature
+  # itself is algo.sampler.temperature (= T_finish when annealing).
+  # Annealing: T(t) = T_start + (T_finish - T_start) * t^anneal_power
+  # (AR: over token positions, first token at t = 1).
+  anneal_temperature: False
+  temperature_start: null  # T_start; null -> 0.8 * T_finish (paper)
+  anneal_power: 1.5
+  freq_penalty: 0.0  # lambda: sequence frequency penalty (AR and SDM)
+  local_freq_penalty: 0.0  # gamma: local frequency penalty (SDM only)
   num_sample_batches: 2  # Total samples: `num_gpus` * `loader.eval_batch_size` * num_sample_batches
   num_sample_log: 2
   semi_ar: False
@@ -93,7 +103,7 @@ trainer:
   check_val_every_n_epoch: null  # Disable end-of-epoch validation. Instead, validate every trainer.val_check_interval steps.
 
 wandb:
-  project: duo
+  project: sdm-speedrun
   group: null
   job_type: null
   name: null

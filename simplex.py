@@ -164,11 +164,21 @@ class AdaptiveTimeSampler(torch.nn.Module):
   centers), sets q(t) ∝ max(0, dL/dt), tracks an EMA of q, and
   stores the CDF on a grid of `grid_size` points for inverse
   transform sampling. The same CDF yields the adaptive sampling grid.
+
+  Deviation from the paper: the CDF is built from
+  (1 - uniform_mix) * q_EMA + uniform_mix * U(0, 1). Without this
+  floor the sampler can lock itself out of low noise levels: the loss
+  profile is estimated only from times it sampled, a region it stops
+  sampling gets a flat (clamped) estimate, hence dL/dt = 0 and zero
+  density, and is never sampled again. On OWT this left t < 0.6
+  untrained after 100k steps. uniform_mix = 0 recovers the paper.
   """
   def __init__(self, buffer_size=524_288, warmup_steps=1000,
                update_every=50, num_bins=50, ema=0.9,
-               grid_size=1000):
+               grid_size=1000, uniform_mix=0.):
     super().__init__()
+    assert 0 <= uniform_mix <= 1
+    self.uniform_mix = uniform_mix
     self.warmup_steps = warmup_steps
     self.update_every = update_every
     self.num_bins = num_bins
@@ -227,6 +237,8 @@ class AdaptiveTimeSampler(torch.nn.Module):
     if self.is_fitted:
       q = self.ema * self.density + (1 - self.ema) * q
     self.density.copy_(q)
+    # The floor is applied after the EMA so that it does not compound.
+    q = (1 - self.uniform_mix) * q + self.uniform_mix
     cdf = torch.cat([
       torch.zeros(1, device=q.device),
       torch.cumulative_trapezoid(q, self.t_grid)])

@@ -272,6 +272,72 @@ def get_logger(name=__name__, level=logging.INFO) -> logging.Logger:
 
 
 # Copied from https://github.com/jdeschena/sdtt/blob/bbc54d5b3c5fcffd79602cff17ed34dde1f3eff6/src/sdtt/core/sampling/utils.py#L10
+def annealed_temperature(t, temperature, sampling_config):
+  """Power-law temperature annealing of Deschenaux et al. (2026),
+  App. M: T(t) = T_start + (T_finish - T_start) t^power, with
+  T_finish = `temperature`. Without annealing, returns `temperature`.
+
+  Args:
+    t: python float in [0, 1], the diffusion time (1 = pure noise).
+    temperature: T_finish, the temperature at t = 1.
+    sampling_config: the `sampling` config group (anneal_temperature,
+      temperature_start, anneal_power).
+  """
+  if not sampling_config.get('anneal_temperature', False):
+    return temperature
+  t_start = sampling_config.get('temperature_start', None)
+  if t_start is None:
+    t_start = 0.8 * temperature  # the paper's default
+  power = sampling_config.get('anneal_power', 1.5)
+  return t_start + (temperature - t_start) * t ** power
+
+
+def sequence_frequency_penalty(logits, tokens, lam):
+  """Sequence frequency penalty of Deschenaux et al. (2026), App. M:
+  zeta_v - lam * log(1 + c_v), with c_v the count of token v in
+  `tokens`.
+
+  Args:
+    logits: (B, V) or (B, L, V) logits.
+    tokens: (B, K) integer tokens to count per sequence (for SDMs the
+      argmax of every position of P_t; for AR the tokens generated
+      so far).
+    lam: penalty strength lambda >= 0.
+  """
+  if lam == 0 or tokens.shape[-1] == 0:
+    return logits
+  counts = torch.zeros(logits.shape[0], logits.shape[-1],
+                       dtype=logits.dtype, device=logits.device)
+  counts.scatter_add_(-1, tokens,
+                      torch.ones_like(tokens, dtype=logits.dtype))
+  if logits.ndim == 3:
+    counts = counts[:, None, :]
+  return logits - lam * torch.log1p(counts)
+
+
+def local_frequency_penalty(logits, tokens, alpha_t, gamma,
+                            vocab_size):
+  """Local frequency penalty (SDMs only) of Deschenaux et al.
+  (2026), App. M: at every position j, subtract
+  gamma * log(1 + alpha_t N / (1 - alpha_t)) from the logit of the
+  token argmax P_{t,j}.
+
+  Args:
+    logits: (B, L, V) logits.
+    tokens: (B, L) argmax of the current simplex state P_t.
+    alpha_t: python float in [0, 1).
+    gamma: penalty strength >= 0.
+    vocab_size: N.
+  """
+  if gamma == 0:
+    return logits
+  weight = gamma * np.log1p(alpha_t * vocab_size / (1 - alpha_t))
+  return logits.scatter_add(
+    -1, tokens[..., None],
+    torch.full(tokens[..., None].shape, - weight,
+               dtype=logits.dtype, device=logits.device))
+
+
 def top_k_top_p_filtering(
     logits,
     top_k=0,

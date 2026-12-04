@@ -20,7 +20,7 @@
 # in bf16 (for every algorithm here, so comparisons stay matched).
 # For the Argmax + SC variant, set algo.input=argmax,
 # algo.self_conditioning=True and trainer.max_steps=770000.
-srun python -u -m main \
+python -u -m main \
   loader.batch_size=32 \
   loader.eval_batch_size=8 \
   data=openwebtext-split \
