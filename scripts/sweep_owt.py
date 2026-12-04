@@ -10,17 +10,21 @@ job on one GPU; jobs run in parallel, one per listed GPU. The script
 can resume: a job whose result is already in --out is skipped.
 
 Examples:
-  # 1) Screen the grid with few samples (fast, noisy).
+  # 1) Screen the grid with few samples (fast, noisy) at the largest
+  #    budget only (budgets in hours of training time).
   python scripts/sweep_owt.py --algo sdm --name sdm \
-    --run outputs/speedrun/sdm_floor --budgets 6 12 24 48 \
+    --run outputs/speedrun/sdm_floor --budgets 10.6 \
+    --sampler-grid adaptive cosine \
     --grid screen --num-samples 32 --out outputs/sweeps/screen.jsonl
 
-  # 2) Re-score only the settings on each model's frontier with many
-  #    samples and two seeds; speedrun_report.py --frontier then
-  #    prefers these rows over the screening ones.
+  # 2) Re-score the settings on each model's frontier with many
+  #    samples and two seeds, at every budget; --settings-budget takes
+  #    the settings from the screened budget. speedrun_report.py
+  #    --frontier then prefers these rows over the screening ones.
   python scripts/sweep_owt.py --algo sdm --name sdm \
-    --run outputs/speedrun/sdm_floor --budgets 6 12 24 48 \
+    --run outputs/speedrun/sdm_floor --budgets 2.7 5.3 7.9 10.6 \
     --grid frontier --from outputs/sweeps/screen.jsonl \
+    --settings-budget 10.6 \
     --num-samples 256 --seeds 1 2 --out outputs/sweeps/final.jsonl
 
   # A checkpoint outside a speedrun (e.g. a released one):
@@ -298,6 +302,11 @@ def main():
                       choices=['raw', 'screen', 'paper', 'frontier'])
   parser.add_argument('--from', dest='from_path',
                       help='earlier results for --grid frontier')
+  parser.add_argument('--settings-budget', type=float, default=None,
+                      help='--grid frontier: take the frontier '
+                           'settings found at this budget (as given '
+                           'when screening) and run them at every '
+                           'budget, so only one budget is screened')
   parser.add_argument('--entropy-window', type=float, nargs=2,
                       default=[4.9, 6.2],
                       help='--grid frontier: only frontier points with '
@@ -344,9 +353,19 @@ def main():
   if args.grid == 'frontier':
     if not args.from_path:
       parser.error('--grid frontier needs --from')
-    front = frontier_settings(args.from_path, args.name,
-                              [t['budget_h'] for t in targets],
-                              args.entropy_window, args.max_frontier)
+    budgets = [t['budget_h'] for t in targets]
+    if args.settings_budget is None:
+      front = frontier_settings(args.from_path, args.name, budgets,
+                                args.entropy_window, args.max_frontier)
+    else:
+      # One screened budget supplies the settings for all of them.
+      shared = frontier_settings(
+        args.from_path, args.name, [args.settings_budget],
+        args.entropy_window, args.max_frontier)[args.settings_budget]
+      if not shared:
+        parser.error(f'no frontier settings at budget '
+                     f'{args.settings_budget:g} h in {args.from_path}')
+      front = {b: shared for b in budgets}
   else:
     settings = build_grid(args)
 
