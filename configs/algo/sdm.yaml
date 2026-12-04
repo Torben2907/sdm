@@ -32,6 +32,9 @@ time_sampler:
   num_bins: 50
   ema: 0.9
   grid_size: 1000
+  # Share of uniform density mixed into the CDF (not in the paper;
+  # see simplex.AdaptiveTimeSampler). 0 = the paper's sampler.
+  uniform_mix: 0.1
 
 sampler:
   kappa: 1.0  # churn; 1 worked best in the paper

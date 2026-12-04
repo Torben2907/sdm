@@ -7,3 +7,6 @@ causal_attention: True
 T: 0
 subs_masking: False
 ignore_bos: False
+
+sampler:
+  temperature: 1.0  # logit temperature at sampling (App. M sweeps)

@@ -73,6 +73,11 @@ def _unsqueeze(x, reference):
 
 
 class TrainerBase(L.LightningModule):
+  # Logit-shaping options of the `sampling` config group
+  # (freq_penalty, local_freq_penalty, anneal_temperature) that the
+  # sampler implements.
+  supported_penalties = frozenset()
+
   def __init__(
     self,
     config,
@@ -398,8 +403,23 @@ class TrainerBase(L.LightningModule):
   def generate_samples(self, num_samples, num_steps, eps):
     raise NotImplementedError
 
+  def _check_sampling_penalties(self):
+    # Checked at sampling time rather than in _validate_configuration,
+    # which not every subclass chains to.
+    for penalty in ('freq_penalty', 'local_freq_penalty'):
+      value = self.config.sampling.get(penalty, 0.)
+      assert value >= 0, f'sampling.{penalty} must be >= 0'
+      assert value == 0 or penalty in self.supported_penalties, (
+        f'sampling.{penalty} is not implemented for '
+        f'{type(self).__name__}')
+    assert (not self.config.sampling.get('anneal_temperature', False)
+            or 'anneal_temperature' in self.supported_penalties), (
+      'sampling.anneal_temperature is not implemented for '
+      f'{type(self).__name__}')
+
   def restore_model_and_sample(self, num_steps, eps=1e-5):
     """Generate samples from the model."""
+    self._check_sampling_penalties()
     # Lightning auto-casting is not working in this method for some reason
     self._eval_mode()
     samples = self.generate_samples(
@@ -842,6 +862,7 @@ class Diffusion(TrainerBase):
     """Generate samples from the model."""
     # Lightning auto-casting is not working in this method for some reason
     # TODO(subham): Test this method after refactoring.
+    self._check_sampling_penalties()
     self._eval_mode()
     (sampling_steps, samples,
      sequence_lengths) = self._semi_ar_sampler(
