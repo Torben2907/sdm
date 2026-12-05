@@ -106,7 +106,7 @@ def pareto_front(points):
 
 def describe(setting):
   """The paper's (p, T_start, lambda, gamma), plus T_finish and the
-  SDM sampler steps."""
+  SDM sampler steps and time grid."""
   t_start = (f'{setting["t_start"]:.2f}' if setting['anneal']
              else 'const')
   text = (f'p={setting["top_p"]:.2f} T={setting["temperature"]:.2f} '
@@ -114,6 +114,8 @@ def describe(setting):
           f'gam={setting["gamma"]:g}')
   if setting.get('steps') is not None:
     text += f' steps={setting["steps"]}'
+  if setting.get('grid') is not None:
+    text += f' grid={setting["grid"]}'
   return text
 
 
