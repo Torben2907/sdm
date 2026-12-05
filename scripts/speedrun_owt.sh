@@ -24,16 +24,19 @@
 # from the clock; compare runs with speedrun_report.py.
 #
 # Usage: sbatch scripts/speedrun_owt.sh {ar|mdlm|duo|sdm} [max_steps] [tag]
+#                                       [val_every]
 # `tag` names the output dir (outputs/speedrun/<tag>) and the WandB
 # run; it defaults to the algo. A run with an existing tag resumes
-# from outputs/speedrun/<tag>/checkpoints/last.ckpt.
+# from outputs/speedrun/<tag>/checkpoints/last.ckpt. `val_every`
+# (optimizer steps, default 2500) sets the eval and checkpoint
+# interval. The env var BATCH_SIZE overrides the per-GPU micro-batch.
 
 algo=$1
 max_steps=${2:-100000}
 tag=${3:-$algo}
+val_every=${4:-2500}  # optimizer steps
 num_gpus=$(nvidia-smi -L | wc -l)
-batch_size=32
-val_every=2500  # optimizer steps
+batch_size=${BATCH_SIZE:-32}
 
 case $algo in
   ar)
@@ -53,7 +56,7 @@ case $algo in
   sdm)
     # Noising materializes several (B, L, vocab) float32 tensors
     # (~10 GiB peak at B=8), so B=32 OOMs on 40GB GPUs.
-    batch_size=8
+    batch_size=${BATCH_SIZE:-8}
     algo_args=(algo=sdm) ;;
   *)
     echo "Unknown algo: $algo (expected ar|mdlm|duo|sdm)"; exit 1 ;;
