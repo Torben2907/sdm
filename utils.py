@@ -184,7 +184,12 @@ class SpeedrunCallback(lightning.Callback):
 
   def state_dict(self):
     # Keeps the clock running across preemptions / requeues.
-    return {'train_time': self.train_time, 'reached': self.reached}
+    # Checkpoints are saved during training, between two pauses of
+    # the clock, so the running segment has to be added.
+    train_time = self.train_time
+    if self._t_start is not None:
+      train_time += time.perf_counter() - self._t_start
+    return {'train_time': train_time, 'reached': self.reached}
 
   def load_state_dict(self, state_dict):
     self.train_time = state_dict['train_time']
